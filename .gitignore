@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+.build-tools/
+/build/
+/dist/
+.env
+.env.*
+.cookie
+settings.bin
+appearance.bin
+scan-*.bin
