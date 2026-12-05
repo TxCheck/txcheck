@@ -89,9 +89,9 @@ def default_store():
     return LocalStore() if os.name == "nt" else SessionStore()
 
 
-def history_filename(encoded_key, endpoint, use_core, profiles, first, last, start):
+def history_filename(encoded_key, endpoint, profiles, first, last, start):
     scope = (
-        encoded_key, "core" if use_core else "electrs", endpoint.host.casefold(), endpoint.port,
+        encoded_key, "core", endpoint.host.casefold(), endpoint.port,
         endpoint.tls, profiles, first, last, start,
     )
     fingerprint = hashlib.sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest()

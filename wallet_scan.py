@@ -38,7 +38,7 @@ def unpack_transaction(record):
     )
 
 
-def scan_history(node, tip, request, saved, use_core, check, progress):
+def scan_history(node, tip, request, saved, check, progress):
     if saved is not None:
         if saved["chain"] != tip.chain:
             saved = None
@@ -56,18 +56,17 @@ def scan_history(node, tip, request, saved, use_core, check, progress):
     )}
     result = ExposureScan(scripts)
     records = list(saved["transactions"]) if saved is not None else []
+    lower = saved["height"] + 1 if saved is not None else request.start
     for record in records:
         check()
         result.accept(*unpack_transaction(record))
-    lower = saved["height"] + 1 if saved is not None else request.start
     if lower <= tip.height:
         if saved is not None:
             progress(f"Refreshing blocks {lower:,}–{tip.height:,} from the saved checkpoint…")
         for height, tx in node.transactions(scripts, tip, lower, check, progress):
-            relevant = result.accept(height, tx)
-            if relevant or not use_core:
+            if result.accept(height, tx):
                 records.append(pack_transaction(height, tx))
-    elif saved is None and use_core:
+    elif saved is None:
         raise NodeError("The starting height is above the Bitcoin Core tip.")
     else:
         progress(f"Already scanned through block {tip.height:,}.")
@@ -89,9 +88,9 @@ def saved_exposures(snapshot):
     return [Exposure(**row) for row in snapshot["exposures"]]
 
 
-def describe_coverage(use_core, request, chain, height):
-    source = "Bitcoin Core" if use_core else "electrs"
-    coverage = f"indices {request.first:,}–{request.last:,} per branch, {source} on {chain} through block {height:,}"
-    if use_core:
-        coverage += f" (starting at {request.start:,})"
+def describe_coverage(request, chain, height):
+    coverage = (f"indices {request.first:,}–{request.last:,} per branch on {chain}; "
+                f"blocks {request.start:,}–{height:,}")
+    if request.start:
+        coverage += f". Earlier blocks 0–{request.start - 1:,} were outside this scan"
     return coverage

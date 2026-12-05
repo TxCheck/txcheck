@@ -1,91 +1,56 @@
 # TxCheck
 
-TxCheck is a watch-only desktop app that shows which Bitcoin UTXOs still use a public key visible on-chain. It checks an account xpub or zpub against the Bitcoin Core or Electrum endpoint you configure.
+TxCheck is a watch-only desktop app for checking a single-signature Bitcoin wallet account against your own Bitcoin Core node. Give it an account extended public key and it looks for public keys already visible on-chain. It shows the confirmed unspent outputs (UTXOs) tied to those keys and the transaction evidence for each finding. TxCheck uses public wallet data and read-only RPC. Your wallet handles signing and broadcasting.
 
-## Install and run
+**Bitcoin Core only.** Support for local electrs and public Electrum servers has been removed, along with the standalone UTXO checker. TxCheck checks a wallet account through a Bitcoin Core node you control. Older builds may still show the removed options.
 
-### Windows
+**Safest setup for wallet privacy.** Run TxCheck with your own Bitcoin Core node over loopback, or connect to your own remote node through a trusted encrypted tunnel or verified TLS. The app derives wallet scripts on your computer. Only your configured Bitcoin Core node receives the scripts and wallet-related RPC queries. Your account extended public key stays on your computer. TxCheck has no public fallback or telemetry.
 
-Open **TxCheck.exe** from a Windows x64 release. The executable includes Python and Tk.
+## Run on Windows
 
-From a source checkout, use Python 3.9 or newer with Tkinter. Double-click **Open TxCheck.cmd**, or use a virtual environment from PowerShell:
+Open the locally built **TxCheck.exe**, double-click **Open TxCheck.cmd**, or run `python app.py` from the source directory. Running from source requires Python 3.9 or newer with Tkinter and OpenSSL RIPEMD-160 support.
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m tkinter
-.\.venv\Scripts\python.exe app.py
-```
+## Connect to your Bitcoin Core node
 
-### Linux
+1. Enable JSON-RPC and `blockfilterindex=1` on your node. Use Bitcoin Core 25.0 or later and wait for the filter index to sync. An archival node provides the block data needed to scan from genesis.
+2. Enter the node's host and port. Mainnet RPC defaults to `127.0.0.1:8332`. Enter the RPC username and password or select a local `.cookie` file. The cookie takes precedence and TxCheck reads its current value when connecting.
+3. Click **Check connection**. The app also checks the saved connection at startup and shows the chain, height, pruning, filter readiness, and transport.
 
-Install Python 3.9 or newer, Tkinter, and venv on a machine with a graphical desktop. On Debian or Ubuntu:
-
-```sh
-sudo apt install python3 python3-venv python3-tk
-```
-
-From the source directory:
-
-```sh
-python3 -m venv .venv
-source .venv/bin/activate
-python -m tkinter
-python app.py
-```
-
-### macOS
-
-Install a current [Python release for macOS](https://www.python.org/downloads/macos/) from python.org. Its installer includes Tkinter. Then run these commands from the source directory in Terminal:
-
-```sh
-python3 -m venv .venv
-source .venv/bin/activate
-python -m tkinter
-python app.py
-```
-
-Close the small Tk test window before running `app.py`. The source app uses the Python standard library and a Python build with OpenSSL RIPEMD-160 support. To check for it, run `python -c "import hashlib; hashlib.new('ripemd160')"`. Keep the project source and any node credentials separate.
-
-On Windows, TxCheck follows the Windows app theme by default. On Linux and macOS, **System** uses the light theme. Choose **Settings → Theme → Light** or **Dark** to override it.
-
-## Connect to your node
-
-Select the **electrs** or **Bitcoin Core** tab to use your own node. Enter its host name or IP and port, then click **Check connection**. The check works with an empty wallet field and shows the chain and height. The selected tab determines which server is used when you click **Scan / refresh wallet**.
-
-- **electrs** uses its Electrum TCP endpoint. The default is `127.0.0.1:50001`. Enable **Use TLS** if the endpoint serves TLS, commonly on port `50002`. The reported height is the height served by electrs.
-- **Bitcoin Core** uses JSON-RPC. The default mainnet endpoint is `127.0.0.1:8332`. Enable RPC on your node and enter its RPC username/password or select a local `.cookie` file. A cookie file takes precedence. Scanning requires Bitcoin Core 25.0 or later and a synced `blockfilterindex=1`. Use an archival node for a full-history Core scan. **Start block** must be at or before the wallet’s first receipt in the checked range so the app can match spending inputs to their funding outputs. HTTPS requires a TLS proxy in front of Core.
-- **Public Electrum** offers Blockstream’s Bitcoin mainnet endpoint, `bitcoin-mainnet.blockstream.info:50002`, over TLS. Select this tab and confirm the privacy prompt to start a scan. The scan keeps your xpub, zpub, and raw public keys on your computer and publishes no transactions. Blockstream can associate the script hashes and transaction IDs you request with your connection and see keys already visible in those transactions. For wallet query privacy, use a node you control. The public preset only runs when you start it manually. [Blockstream endpoint documentation](https://help.blockstream.com/blockstream-explorer-api/more/deprecation-of-legacy-electrum-rpc-endpoints)
-- TLS verifies the server’s certificate and hostname. For a private CA, select its PEM certificate in **TLS CA file**. Use plaintext on loopback or inside a trusted private connection or tunnel.
-
-The app makes direct connections to the selected endpoint and has no public fallback or telemetry. It derives scripts locally and sends script hashes to electrs or output scripts to Bitcoin Core. The configured endpoint can associate queries from the same scan with each other. Use a node you control or an endpoint you trust with that wallet history. TxCheck uses read-only calls and leaves signing and broadcasting to your wallet.
+TxCheck accepts loopback and private-network endpoints. **Use TLS** verifies the certificate and hostname for a TLS proxy in front of Core. Select the proxy's CA certificate if it uses a private CA. With TLS off, RPC credentials and wallet queries travel in plaintext unless protected by a separate tunnel. Even on a private LAN, use trusted network equipment and keep Bitcoin Core RPC off the public internet.
 
 ## Scan a wallet
 
 1. Paste the account-level extended public key from your wallet, such as the export at `m/84'/0'/0'`. Scan each account separately.
 2. Set the address type and inclusive address index range. The default **0–99** checks 100 receiving addresses and 100 change addresses. In Sparrow, open **Addresses** and scroll to the last used address in **Receive Addresses** and **Change Addresses**. Include addresses with transaction history and a zero balance. Turn off **View → Bitcoin Addresses → Hide Empty Used Addresses** to reveal them if needed. Sparrow can show unused addresses after the last used one. Hover over the last used address in each list to see its path. If it ends in `../0/48`, the index is **48**. Keep the start at **0** and enter the higher of the two indices as the end. A smaller range can miss findings and unspent outputs. A larger range takes more work to scan. The **?** beside the range shows these steps in the app. For `xpub`, the prefix-based option checks legacy, nested SegWit, and native SegWit. Choose **Taproot (BIP86)** explicitly for a Taproot account. The app also accepts `ypub` and the test-network equivalents `tpub`, `upub`, and `vpub`.
-3. Click **Scan / refresh wallet**. Select a historical finding to see its full TXID and public key. Use **Copy exposure TXID**, **Copy evidence**, or right-click a result cell to copy its value. You can also select text in the details area and copy it.
+3. Set **Start block** to **0** for a genesis scan. If you already saved a later start block, the app keeps it and calls out the omitted blocks in the results. Changing the start block creates a new scan scope. A first scan from genesis can take a while.
+4. Click **Scan / refresh wallet**. Select a historical finding to see its full TXID and public key. Use **Copy exposure TXID**, **Copy evidence**, or right-click a result cell to copy its value. You can also select text in the details area and copy it.
 
 Legacy P2PKH spends reveal the public key in the input script. Native and nested P2WPKH spends reveal it in the witness. P2PK outputs contain the public key directly. BIP86 Taproot outputs expose the tweaked x-only output key as soon as the receiving transaction confirms. Each result includes a block height, a zero-based input or output index, and a derivation path relative to the account.
 
-The scan covers the supported script types and the selected range through the node’s reported height. **No public-key exposures found** describes that coverage. Exposure history covers confirmed transactions. Mempool checks contribute to current output status. Multisig, custom descriptors and arbitrary public-key reuse in unrelated scripts are outside the scan.
+The scan covers the configured address types, receiving and change indices, and block range. It also checks bare P2PK forms for the derived keys. **No public-key exposures found** describes that coverage through the reported block height. A key reused across supported script types can affect outputs at different addresses. Reuse can go undetected when one of those script types is outside the scan. Multisig, custom descriptors, and other wallet accounts are outside its scope. Exposure history covers confirmed transactions. The node's mempool is used to flag pending spends in the current UTXO review.
 
-## Save settings and refresh
+## Scan speed and coverage
 
-Use **Settings → Save settings…** after entering your connection details and wallet key. The menu saves both node configurations and lets you choose whether to save the extended public key, RPC password, and scan history. On Windows, TxCheck stores encrypted settings and scan files in `%LOCALAPPDATA%\TxCheck`, protected by Windows DPAPI for your Windows user. On Linux and macOS, settings and scan checkpoints stay in memory and are cleared on exit. For cookie authentication, TxCheck remembers the file path and reads the current cookie when connecting.
+Bitcoin Core scans its compact block-filter index in batches. TxCheck reads transaction data from candidate blocks to verify matches, and can request individual matching transactions when the node supports `getdescriptoractivity`. The full blockchain stays on your node, and the desktop app keeps a wallet-specific checkpoint. Initial runtime depends on the block range, address range, node performance, and number of matches.
 
-With saved history enabled, TxCheck retains wallet transactions, the last completed block, and the last successful exposed-UTXO check. On Windows, the **Exposed UTXOs** tab shows the saved check on reopening, with its timestamp and block height. TxCheck then refreshes it through the selected private node when **Refresh saved wallet on startup** is enabled and the connection details are saved. **Scan / refresh wallet** starts a refresh manually. Core begins at the block after the saved checkpoint. Electrs looks up script history through its Electrum endpoint and downloads only confirmed transactions above the checkpoint. If the chain reorganizes past the checkpoint, TxCheck rebuilds the scan from the original start. Different wallet keys, node endpoints, address types, and scan ranges have their own checkpoints.
+| Choice | What to expect |
+| --- | --- |
+| Start at block **0** | Broadest block coverage for the selected account, script types, and indices. An archival node is required and the first scan can take a while. |
+| Start at a later block | A faster first pass. Earlier blocks are excluded. Choose this only when the omitted history is acceptable, since older receipts or spends can be needed to spot reuse or match funding outputs. |
+| Refresh the same wallet and scan range | With saved history enabled, TxCheck verifies the checkpoint and scans new blocks. At the same tip it can refresh the UTXO status without walking the filters again. |
+| Select a smaller address range | Fewer scripts to check. Any used receiving or change index outside the range is missed. |
 
-If a request times out, the scan error names the node method and, for Core block-filter scans, the affected block range. A stopped refresh leaves the last completed checkpoint available for retry.
+Use **Start block 0** and include every used receiving and change index when you want the most thorough scan TxCheck can perform. Changing the wallet, node endpoint, address type, index range, or start block selects a separate checkpoint. A pruned node can only scan ranges for which it still has the necessary block data.
 
-Each node tab has its own scan progress and results. Switch tabs to review a completed scan or start another while one is still running. **Cancel** acts on the selected tab. If an Electrum history or transaction lookup times out, TxCheck reconnects to the same server and tries that lookup once more.
+## Saved settings and incremental scans
 
-Scans completed in versions before saved history was added need one new baseline scan before they can refresh incrementally.
+Use **Settings → Save settings…** to save the Core connection, scan range and your storage preferences. Saving the extended public key or RPC password is opt-in for new configurations. On Windows, the settings and scan files are encrypted by Windows DPAPI for your Windows user in `%LOCALAPPDATA%\TxCheck`. On other platforms they stay in memory for the session. Existing Core settings, scan history and saved startup preferences carry over.
 
-## Scan speed and progress
+A completed scan saves its block height and hash, the relevant transactions, and the last successful exposed-UTXO check when history storage is enabled. A refresh checks the checkpoint against your node and starts with the next block. If a reorganization invalidates the checkpoint, TxCheck rebuilds from the configured start. A cancelled scan or an incomplete block-filter pass leaves the previous completed checkpoint available. When the height is unchanged, TxCheck can still refresh output status against the node's current UTXO set and mempool.
 
-For an initial scan, electrs can look up indexed script history without walking the chain’s block filters. Bitcoin Core scans compact filters over the selected block range. If you know the earliest receipt for the account, set **Start block** to that block or an earlier one to shorten the initial pass.
+With history enabled, **Scan / refresh wallet** also saves the scan setup, including a change to **Start block**. The existing preferences still control whether TxCheck saves the account key or RPC password. If you keep the account key out of saved settings, paste the same key again to see its history after reopening.
 
-The Core progress line shows the current range and the last height reported by Core while it works through filters. Core publishes height updates in steps. When TxCheck reads matching transaction data it shows the exact block. Where the node supports `getdescriptoractivity`, TxCheck downloads matching transactions individually for sparsely matched blocks. With older archival Core versions, the node rejects filter false positives before TxCheck downloads candidate blocks.
+You can enable automatic wallet refresh in **Settings → Save settings…**. It uses an existing checkpoint and requires a saved account key and usable RPC credentials or a cookie file. When only checking the node connection, TxCheck does not query wallet scripts.
 
 ## Exposed UTXOs
 
@@ -102,13 +67,11 @@ You can choose several available outputs for one transaction if your wallet can 
 
 Historical exposures are permanent. Public-key publication is normal in the supported spend types and by design for Taproot outputs. A finding alone does not require moving funds. TxCheck provides instructions and leaves signing and broadcasting to your wallet.
 
-## Development
+## Verify and build locally
 
-Run `python -m unittest -v` to exercise published derivation vectors, transaction detection, exposure status changes, and both transports using local fixtures. The Windows encryption test runs on Windows. Tests use public test vectors and loopback node fixtures. Include the app version, backend, network, and a scrubbed reproduction when reporting issues. Keep real wallet keys, transaction identifiers, node credentials, and `%LOCALAPPDATA%\TxCheck` files out of Git and shared reports.
+Run `python -m unittest -v` for the derivation, transaction, storage and Bitcoin Core tests. Tests use public vectors and local node fixtures.
 
-### Build the Windows executable
-
-Use 64-bit Windows Python with Tkinter. From PowerShell in the source directory:
+Use 64-bit Windows Python with Tkinter to build the executable.
 
 ```powershell
 python -m venv .venv
@@ -117,9 +80,4 @@ python -m venv .venv
 Get-FileHash .\dist\TxCheck.exe -Algorithm SHA256
 ```
 
-The build creates a standalone, unsigned `dist\TxCheck.exe`. PyInstaller's build output and the executable are ignored by Git. Attach the executable and checksum to a GitHub release when publishing a build.
-
-- [electrs connection and usage](https://github.com/romanz/electrs/blob/master/doc/usage.md)
-- [Bitcoin Core scanblocks RPC](https://bitcoincore.org/en/doc/25.0.0/rpc/blockchain/scanblocks/)
-- [Bitcoin Core getdescriptoractivity RPC](https://bitcoincore.org/en/doc/29.0.0/rpc/blockchain/getdescriptoractivity/)
-- [BIP84 derivation](https://github.com/bitcoin/bips/blob/master/bip-0084.mediawiki) and [BIP86 derivation](https://github.com/bitcoin/bips/blob/master/bip-0086.mediawiki)
+The build creates an unsigned local executable at `dist\TxCheck.exe`. Build files and local settings are ignored by Git. Keep wallet keys and RPC credentials out of the source tree.

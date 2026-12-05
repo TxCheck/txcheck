@@ -1,7 +1,7 @@
-"""Direct, read-only connections to a user-selected Bitcoin backend."""
+"""Direct, read-only connections to a private Bitcoin Core node."""
 
 import base64
-import hashlib
+import ipaddress
 import http.client
 import json
 import socket
@@ -14,19 +14,16 @@ from pathlib import Path
 from transactions import PendingSpend, Reader, UnspentOutput, decode_transaction
 from wallet import hash256
 
-CHAINS = {
-    "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f": "main",
-    "000000000933ea01ad0ee984209779baaec3ced90fa3f408719526f8d77f4943": "testnet3",
-    "00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043": "testnet4",
-    "00000008819873e925422c1ff0f99f7cc9bbb232af63a077a380a3633bee1ef6": "signet",
-    "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206": "regtest",
-}
+SUPPORTED_CHAINS = {"main", "testnet3", "testnet4", "signet", "regtest"}
+PRIVATE_NETWORKS = tuple(map(ipaddress.ip_network, (
+    "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+    "100.64.0.0/10", "::1/128", "fc00::/7", "fe80::/10",
+)))
 
 CORE_SCAN_BATCH = 25_000
 CORE_STATUS_INTERVAL = 1.5
 CORE_ACTIVITY_BATCH = 24
 CORE_FULL_BLOCK_THRESHOLD = 4
-ELECTRS_LOOKUP_TIMEOUT = 60
 
 
 class NodeError(Exception):
@@ -34,10 +31,6 @@ class NodeError(Exception):
         super().__init__(message)
         self.rpc_code = rpc_code
         self.http_status = http_status
-
-
-class ElectrsTimeout(NodeError):
-    pass
 
 
 @dataclass(frozen=True)
@@ -72,15 +65,29 @@ def rpc_result(reply):
     return reply["result"]
 
 
-def header_hash(encoded):
-    raw = bytes.fromhex(encoded)
-    if len(raw) != 80:
-        raise NodeError("The node returned an invalid block header.")
-    return hash256(raw)[::-1].hex()
-
-
-def script_hash(script):
-    return hashlib.sha256(script).digest()[::-1].hex()
+def private_connection(address, timeout, source_address):
+    last_error = None
+    for family, kind, protocol, _, sockaddr in socket.getaddrinfo(*address, type=socket.SOCK_STREAM):
+        ip = ipaddress.ip_address(sockaddr[0].split("%", 1)[0])
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if not any(ip in network for network in PRIVATE_NETWORKS):
+            continue
+        connection = socket.socket(family, kind, protocol)
+        try:
+            connection.settimeout(timeout)
+            if source_address is not None:
+                connection.bind(source_address)
+            # Use the checked numeric address without resolving the hostname again.
+            connection.connect(sockaddr)
+        except OSError as error:
+            connection.close()
+            last_error = error
+        else:
+            return connection
+    if last_error is not None:
+        raise last_error
+    raise NodeError("Bitcoin Core must resolve to a local or private network address.")
 
 
 def checked_transaction(encoded, txid):
@@ -89,153 +96,6 @@ def checked_transaction(encoded, txid):
     if tx.txid[::-1].hex() != txid or raw.offset != len(raw.data):
         raise NodeError("The node returned transaction data that does not match its transaction ID.")
     return tx
-
-
-class Electrs:
-    def __init__(self, endpoint):
-        self.endpoint = endpoint
-        self.request_id = 0
-
-    def __enter__(self):
-        endpoint = self.endpoint
-        try:
-            self.socket = socket.create_connection((endpoint.host, endpoint.port), timeout=15)
-        except (TimeoutError, socket.timeout):
-            raise NodeError("electrs timed out opening the TCP connection after 15 seconds.") from None
-        try:
-            if endpoint.tls:
-                self.socket = endpoint.ssl_context().wrap_socket(
-                    self.socket, server_hostname=endpoint.host
-                )
-            self.stream = self.socket.makefile("rb")
-            self.call("server.version", "TxCheck", "1.4")
-        except (TimeoutError, socket.timeout):
-            self.close()
-            raise NodeError("electrs timed out during TLS negotiation after 15 seconds.") from None
-        except BaseException:
-            self.close()
-            raise
-        return self
-
-    def close(self):
-        if hasattr(self, "stream"):
-            self.stream.close()
-        self.socket.close()
-
-    def __exit__(self, *_):
-        self.close()
-
-    def call(self, method, *params):
-        self.request_id += 1
-        request = {"jsonrpc": "2.0", "id": self.request_id, "method": method, "params": params}
-        timeout = ELECTRS_LOOKUP_TIMEOUT if method in (
-            "blockchain.scripthash.get_history", "blockchain.transaction.get", "blockchain.scripthash.listunspent"
-        ) else 15
-        self.socket.settimeout(timeout)
-        try:
-            self.socket.sendall(json.dumps(request).encode() + b"\n")
-            while True:
-                line = self.stream.readline(32 * 1024 * 1024)
-                if not line.endswith(b"\n"):
-                    raise NodeError("The electrs connection closed or returned an oversized response.")
-                reply = json.loads(line)
-                if reply.get("id") == self.request_id:
-                    return rpc_result(reply)
-                if reply.get("id") is not None or "method" not in reply:
-                    raise NodeError("The electrs server returned an unexpected response.")
-        except (TimeoutError, socket.timeout):
-            raise ElectrsTimeout(f"electrs timed out waiting for {method} after {timeout} seconds.") from None
-
-    def lookup(self, method, argument, check, on_retry=None):
-        try:
-            return self.call(method, argument)
-        except ElectrsTimeout:
-            check()
-            if on_retry is not None:
-                on_retry()
-            self.close()
-            try:
-                self.__enter__()
-                check()
-                return self.call(method, argument)
-            except (NodeError, OSError) as error:
-                raise NodeError(f"{error} A reconnect and retry on the same server failed.") from error
-
-    def tip(self):
-        genesis = self.block_hash(0)
-        if genesis not in CHAINS:
-            raise NodeError("The electrs server reports an unsupported Bitcoin network.")
-        tip = self.call("blockchain.headers.subscribe")
-        return ChainTip(CHAINS[genesis], tip["height"], header_hash(tip["hex"]))
-
-    def block_hash(self, height):
-        return header_hash(self.call("blockchain.block.header", height))
-
-    def transactions(self, scripts, tip, start, check, progress):
-        if start > tip.height:
-            return
-        history = {}
-        total = len(scripts)
-        for index, script in enumerate(scripts, 1):
-            check()
-            label = f"script {index:,} of {total:,}"
-            if index == 1 or index % 10 == 0 or index == total:
-                progress(f"Reading Electrum history for {label}")
-            try:
-                items = self.lookup(
-                    "blockchain.scripthash.get_history", script_hash(script), check,
-                    lambda: progress(f"Electrum history request timed out for {label}. Reconnecting…"),
-                )
-            except NodeError as error:
-                raise NodeError(f"Electrum history for {label}: {error}") from error
-            for item in items:
-                height = item["height"]
-                if max(start, 1) <= height <= tip.height:
-                    txid = item["tx_hash"]
-                    if history.setdefault(txid, height) != height:
-                        raise NodeError("Electrs reported inconsistent transaction heights. Retry the scan.")
-        for index, (txid, height) in enumerate(sorted(history.items(), key=lambda pair: pair[1]), 1):
-            check()
-            if index == 1 or index % 10 == 0:
-                progress(f"Reading electrs transaction {index:,} of {len(history):,} · block {height:,}")
-            raw = self.lookup("blockchain.transaction.get", txid, check)
-            yield height, checked_transaction(raw, txid)
-        if self.block_hash(tip.height) != tip.block_hash:
-            raise NodeError("Electrs changed chains during the scan. Retry the scan.")
-
-    def unspent(self, candidates, tip, check):
-        by_script = {}
-        pending_inputs = {}
-        for output in candidates:
-            by_script.setdefault(output.entry.script, {})[(output.txid, output.index)] = output
-        for script, known in by_script.items():
-            check()
-            key = script_hash(script)
-            unspent = set()
-            for item in self.lookup("blockchain.scripthash.listunspent", key, check):
-                outpoint = item["tx_hash"], item["tx_pos"]
-                output = known.get(outpoint)
-                if output is not None and item["height"] == output.height:
-                    unspent.add(outpoint)
-                    yield UnspentOutput(output, item["value"])
-            missing = known.keys() - unspent
-            if not missing:
-                continue
-            for item in self.lookup("blockchain.scripthash.get_history", key, check):
-                check()
-                if item["height"] > 0:
-                    continue
-                txid = item["tx_hash"]
-                if txid not in pending_inputs:
-                    tx = checked_transaction(self.lookup("blockchain.transaction.get", txid, check), txid)
-                    pending_inputs[txid] = {(entry.prev_txid[::-1].hex(), entry.prev_index) for entry in tx.inputs}
-                for outpoint in missing & pending_inputs[txid]:
-                    yield PendingSpend(known[outpoint])
-                    missing.remove(outpoint)
-                if not missing:
-                    break
-        if by_script and self.block_hash(tip.height) != tip.block_hash:
-            raise NodeError("Electrs changed chains during the unspent-output check.")
 
 
 class BitcoinCore:
@@ -258,6 +118,8 @@ class BitcoinCore:
             )
         else:
             self.connection = http.client.HTTPConnection(endpoint.host, endpoint.port, timeout=self.timeout)
+        # Keep the original hostname for HTTP Host and TLS certificate validation.
+        self.connection._create_connection = private_connection
         return self
 
     def __exit__(self, *_):
@@ -299,7 +161,7 @@ class BitcoinCore:
         else:
             note = ""
         chain = "testnet3" if info["chain"] == "test" else info["chain"]
-        if chain not in CHAINS.values():
+        if chain not in SUPPORTED_CHAINS:
             raise NodeError("Bitcoin Core reports an unsupported Bitcoin network.")
         self.prune_height = info["pruneheight"] if info["pruned"] else 0
         self.pruned = info["pruned"]
@@ -406,7 +268,7 @@ class BitcoinCore:
         if tip.note:
             raise NodeError(tip.note)
         if start < self.prune_height:
-            raise NodeError(f"Bitcoin Core pruned blocks below {self.prune_height:,}. Use electrs or an archival node for older history.")
+            raise NodeError(f"Bitcoin Core pruned blocks below {self.prune_height:,}. Use an archival Bitcoin Core node for older history.")
         if start > tip.height:
             raise NodeError("The starting height is above the Bitcoin Core tip.")
         descriptors = [f"raw({script.hex()})" for script in scripts]

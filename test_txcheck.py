@@ -2,7 +2,6 @@ import hashlib
 import json
 import os
 import socket
-import socketserver
 import tempfile
 import threading
 import unittest
@@ -12,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from local_store import LocalStore, SessionStore, history_filename
-from nodes import BitcoinCore, ChainTip, Electrs, ElectrsTimeout, Endpoint, NodeError, header_hash
+from nodes import BitcoinCore, ChainTip, Endpoint, NodeError
 from remediation import CheckedReview, guidance
 from transactions import ExposureScan, FundingOutput, PendingSpend, Reader, UnspentOutput, decode_transaction
 from wallet import LEGACY, NATIVE, NESTED, P2PK, TAPROOT, address_for, derive_scripts, hash256, read_account
@@ -21,13 +20,8 @@ from wallet_scan import ScanRequest, saved_exposures, scan_history
 # Public account vectors from BIP84 and BIP86.
 ZPUB = "zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVCToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs"
 XPUB = "xpub6BgBgsespWvERF3LHQu6CnqdvfEvtMcQjYrcRzx53QJjSxarj2afYWcLteoGVky7D3UKDP9QyrLprQ3VCECoY49yfdDEHGCtMMj92pReUsQ"
-MAIN_GENESIS = (
-    "01000000" + "00" * 32 +
-    "3ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a"
-    "29ab5f49ffff001d1dac2b7c"
-)
 HEADER = bytes(range(80))
-BLOCK_HASH = header_hash(HEADER.hex())
+BLOCK_HASH = hash256(HEADER)[::-1].hex()
 
 
 def no_op(*_):
@@ -81,14 +75,6 @@ def serve(server):
             thread.join()
 
 
-class ElectrumHandler(socketserver.StreamRequestHandler):
-    def handle(self):
-        for line in self.rfile:
-            request = json.loads(line)
-            result = self.server.reply(request["method"], request["params"])
-            self.wfile.write(json.dumps({"id": request["id"], "result": result}).encode() + b"\n")
-
-
 class CoreHandler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -109,49 +95,6 @@ class CoreHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
-
-
-def electrs_fixture(with_reuse=False):
-    derived = scripts()
-    entry = next(iter(derived.values()))
-    funding, funding_id, spend, spend_id = sample(entry)
-    script_hash = hashlib.sha256(entry.script).digest()[::-1].hex()
-    history = [{"height": 2, "tx_hash": spend_id}, {"height": 1, "tx_hash": funding_id}]
-    unspent = []
-    safe_history = []
-    safe_unspent = []
-    safe_entry = next(item for item in derived.values() if item.profile == NATIVE and item.path == "1/0")
-    safe_hash = hashlib.sha256(safe_entry.script).digest()[::-1].hex()
-    transactions = {funding_id: funding.hex(), spend_id: spend.hex()}
-    if with_reuse:
-        for value in (1, 2, 3):
-            raw, txid = serialize(bytes((value,)) * 36, b"", entry.script)
-            transactions[txid] = raw.hex()
-            history.append({"height": 2, "tx_hash": txid})
-            if value != 3:
-                unspent.append({"height": 2, "tx_hash": txid, "tx_pos": 0, "value": 1000})
-        pending, pending_id = serialize(bytes.fromhex(txid)[::-1] + bytes(4), b"", b"\x51",
-                                        witness=(b"signature", entry.key))
-        transactions[pending_id] = pending.hex()
-        history.append({"height": 0, "tx_hash": pending_id})
-        raw, txid = serialize(bytes((4,)) * 36, b"", safe_entry.script)
-        transactions[txid] = raw.hex()
-        safe_history.append({"height": 2, "tx_hash": txid})
-        safe_unspent.append({"height": 2, "tx_hash": txid, "tx_pos": 0, "value": 1000})
-    server = socketserver.TCPServer(("127.0.0.1", 0), ElectrumHandler)
-
-    def reply(method, params):
-        return {
-            "server.version": lambda: ["fixture", "1.4"],
-            "blockchain.block.header": lambda: MAIN_GENESIS if params[0] == 0 else HEADER.hex(),
-            "blockchain.headers.subscribe": lambda: {"height": 2, "hex": HEADER.hex()},
-            "blockchain.scripthash.get_history": lambda: {script_hash: history, safe_hash: safe_history}.get(params[0], []),
-            "blockchain.transaction.get": lambda: transactions[params[0]],
-            "blockchain.scripthash.listunspent": lambda: {script_hash: unspent, safe_hash: safe_unspent}.get(params[0], []),
-        }[method]()
-
-    server.reply = reply
-    return server, derived, spend_id
 
 
 def core_fixture(with_reuse=False, targeted=False):
@@ -270,45 +213,41 @@ class TxCheckTest(unittest.TestCase):
         result.accept(2, decode_transaction(Reader(unrelated)))
         self.assertEqual(result.finish(), [])
 
-    def test_both_node_transports(self):
-        for fixture, backend in ((electrs_fixture, Electrs), (core_fixture, BitcoinCore)):
-            with self.subTest(backend=backend.__name__):
-                server, derived, spend_id = fixture()
-                result = ExposureScan(derived)
-                with serve(server) as port, backend(Endpoint("127.0.0.1", port, False, "u", "p")) as node:
-                    tip = node.tip()
-                    self.assertEqual((tip.chain, tip.height, tip.note), ("main", 2, ""))
-                    for height, tx in node.transactions(derived, tip, 0, no_op, no_op):
-                        result.accept(height, tx)
-                row, = result.finish()
-                self.assertEqual((row.txid, row.height), (spend_id, 2))
+    def test_core_transport(self):
+        server, derived, spend_id = core_fixture()
+        result = ExposureScan(derived)
+        with serve(server) as port, BitcoinCore(Endpoint("127.0.0.1", port, False, "u", "p")) as node:
+            tip = node.tip()
+            self.assertEqual((tip.chain, tip.height, tip.note), ("main", 2, ""))
+            for height, tx in node.transactions(derived, tip, 0, no_op, no_op):
+                result.accept(height, tx)
+        row, = result.finish()
+        self.assertEqual((row.txid, row.height), (spend_id, 2))
 
-    def test_both_backends_check_funded_reused_keys_and_exclude_spent_outputs(self):
-        for fixture, backend in ((electrs_fixture, Electrs), (core_fixture, BitcoinCore)):
-            with self.subTest(backend=backend.__name__):
-                server, derived, _ = fixture(with_reuse=True)
-                result = ExposureScan(derived)
-                with serve(server) as port, backend(Endpoint("127.0.0.1", port, False, "u", "p")) as node:
-                    tip = node.tip()
-                    for height, tx in node.transactions(derived, tip, 0, no_op, no_op):
-                        result.accept(height, tx)
-                    exposures = result.finish()
-                    candidates = result.unspent_candidates(exposures)
-                    self.assertEqual(len(candidates), 3)
-                    self.assertTrue(all(output.entry.path == "0/0" for output in candidates))
-                    coins = list(node.unspent(candidates, tip, no_op))
-                self.assertEqual(sum(isinstance(coin, UnspentOutput) for coin in coins), 2)
-                self.assertEqual(sum(isinstance(coin, PendingSpend) for coin in coins), 1)
-                review = guidance(exposures, coins, tip)
-                self.assertIn("2 confirmed UTXOs", review.summary)
-                self.assertIn("One transaction can spend all 2 available outputs", review.instructions)
-                self.assertIn("Use separate transactions", review.instructions)
-                self.assertEqual([row.exposure for row in review.outputs],
-                                 ["Exposed by a spend", "Exposed by a spend"])
-                self.assertEqual({row.sats for row in review.outputs}, {1000})
-                self.assertTrue(all(row.address.startswith("bc1q") for row in review.outputs))
-                state, = review.resolutions
-                self.assertEqual((state.label, state.unspent, state.pending), ("Unspent funds", 2, 1))
+    def test_core_checks_funded_reused_keys_and_excludes_spent_outputs(self):
+        server, derived, _ = core_fixture(with_reuse=True)
+        result = ExposureScan(derived)
+        with serve(server) as port, BitcoinCore(Endpoint("127.0.0.1", port, False, "u", "p")) as node:
+            tip = node.tip()
+            for height, tx in node.transactions(derived, tip, 0, no_op, no_op):
+                result.accept(height, tx)
+            exposures = result.finish()
+            candidates = result.unspent_candidates(exposures)
+            self.assertEqual(len(candidates), 3)
+            self.assertTrue(all(output.entry.path == "0/0" for output in candidates))
+            coins = list(node.unspent(candidates, tip, no_op))
+        self.assertEqual(sum(isinstance(coin, UnspentOutput) for coin in coins), 2)
+        self.assertEqual(sum(isinstance(coin, PendingSpend) for coin in coins), 1)
+        review = guidance(exposures, coins, tip)
+        self.assertIn("2 confirmed UTXOs", review.summary)
+        self.assertIn("One transaction can spend all 2 available outputs", review.instructions)
+        self.assertIn("Use separate transactions", review.instructions)
+        self.assertEqual([row.exposure for row in review.outputs],
+                         ["Exposed by a spend", "Exposed by a spend"])
+        self.assertEqual({row.sats for row in review.outputs}, {1000})
+        self.assertTrue(all(row.address.startswith("bc1q") for row in review.outputs))
+        state, = review.resolutions
+        self.assertEqual((state.label, state.unspent, state.pending), ("Unspent funds", 2, 1))
 
     def test_guidance_for_one_no_outputs_and_immature_coinbase(self):
         derived = scripts(XPUB, (TAPROOT,))
@@ -378,49 +317,31 @@ class TxCheckTest(unittest.TestCase):
         request = ScanRequest(account, True, (NATIVE,), 0, 0, 0, "test")
 
         first_tip = ChainTip("main", 1, hashes[1])
-        _, exposures, saved, advanced = scan_history(node, first_tip, request, None, True, no_op, no_op)
+        _, exposures, saved, advanced = scan_history(node, first_tip, request, None, no_op, no_op)
         self.assertEqual(exposures, [])
         self.assertTrue(advanced)
         tip = ChainTip("main", 2, hashes[2])
-        _, exposures, updated, advanced = scan_history(node, tip, request, saved, True, no_op, no_op)
+        _, exposures, updated, advanced = scan_history(node, tip, request, saved, no_op, no_op)
         self.assertEqual(starts, [0, 2])
         self.assertEqual(exposures[0].txid, spend_id)
         self.assertEqual(exposures, saved_exposures(updated))
         self.assertEqual(len(updated["transactions"]), 2)
         self.assertTrue(advanced)
 
-        _, exposures, _, advanced = scan_history(node, tip, request, updated, True, no_op, no_op)
+        _, exposures, _, advanced = scan_history(node, tip, request, updated, no_op, no_op)
         self.assertEqual(starts, [0, 2])
         self.assertFalse(advanced)
         with self.assertRaisesRegex(NodeError, "saved checkpoint"):
-            scan_history(node, first_tip, request, updated, True, no_op, no_op)
+            scan_history(node, first_tip, request, updated, no_op, no_op)
         hashes[2] = "reorg"
         rows.pop()
         tip = ChainTip("main", 2, hashes[2])
-        _, exposures, rebuilt, advanced = scan_history(node, tip, request, updated, True, no_op, no_op)
+        _, exposures, rebuilt, advanced = scan_history(node, tip, request, updated, no_op, no_op)
         self.assertEqual(starts, [0, 2, 0])
         self.assertEqual(exposures, [])
         self.assertEqual(rebuilt["hash"], "reorg")
         self.assertTrue(advanced)
 
-    def test_electrs_refresh_requests_only_new_raw_transactions(self):
-        server, derived, spend_id = electrs_fixture()
-        reply = server.reply
-        requested = []
-
-        def count(method, params):
-            if method == "blockchain.transaction.get":
-                requested.append(params[0])
-            return reply(method, params)
-
-        server.reply = count
-        with serve(server) as port, Electrs(Endpoint("127.0.0.1", port, False)) as node:
-            tip = node.tip()
-            transactions = list(node.transactions(derived, tip, 2, no_op, no_op))
-        self.assertEqual(requested, [spend_id])
-        self.assertEqual(len(transactions), 1)
-
-    @unittest.skipUnless(os.name == "nt", "Windows DPAPI")
     def test_protected_settings(self):
         with tempfile.TemporaryDirectory() as directory:
             store = LocalStore(directory)
@@ -446,10 +367,38 @@ class TxCheckTest(unittest.TestCase):
         self.assertIsNone(SessionStore().read("settings.bin"))
 
     def test_cache_scope(self):
-        endpoint = Endpoint("127.0.0.1", 50001, False)
-        name = history_filename(ZPUB, endpoint, False, (NATIVE,), 0, 99, 0)
-        self.assertNotEqual(name, history_filename(ZPUB, endpoint, False, (NATIVE,), 0, 199, 0))
-        self.assertNotEqual(name, history_filename(ZPUB, endpoint, True, (NATIVE,), 0, 99, 0))
+        endpoint = Endpoint("127.0.0.1", 8332, False)
+        name = history_filename(ZPUB, endpoint, (NATIVE,), 0, 99, 0)
+        legacy_scope = (ZPUB, "core", "127.0.0.1", 8332, False, (NATIVE,), 0, 99, 0)
+        legacy_fingerprint = hashlib.sha256(json.dumps(legacy_scope, separators=(",", ":")).encode()).hexdigest()
+        self.assertEqual(name, f"scan-{legacy_fingerprint}.bin")
+        self.assertNotEqual(name, history_filename(ZPUB, endpoint, (NATIVE,), 0, 199, 0))
+        self.assertNotEqual(name, history_filename(ZPUB, endpoint, (NATIVE,), 0, 99, 673000))
+
+    def test_rpc_blocks_public_addresses_before_connecting(self):
+        for tls in (False, True):
+            with self.subTest(tls=tls), BitcoinCore(Endpoint("node.example", 8332, tls, "u", "p")) as core:
+                answers = [
+                    (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("8.8.8.8", 8332)),
+                    (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("::ffff:8.8.8.8", 8332, 0, 0)),
+                ]
+                with patch("nodes.socket.getaddrinfo", return_value=answers), patch("nodes.socket.socket") as connect:
+                    with self.assertRaisesRegex(NodeError, "local or private network address"):
+                        core.call("getblockchaininfo")
+                    connect.assert_not_called()
+
+    def test_rpc_connects_to_the_checked_private_address(self):
+        answers = [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("8.8.8.8", 8332)),
+            (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("fe80::1234", 8332, 0, 9)),
+        ]
+        with BitcoinCore(Endpoint("node.local", 8332, False, "u", "p")) as core:
+            with patch("nodes.socket.getaddrinfo", return_value=answers) as resolve:
+                with patch("nodes.socket.socket") as connect:
+                    core.connection.connect()
+                    connect.assert_called_once_with(socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+                    connect.return_value.connect.assert_called_once_with(("fe80::1234", 8332, 0, 9))
+                    resolve.assert_called_once_with("node.local", 8332, type=socket.SOCK_STREAM)
 
     def test_timeout_explains_which_node_request_failed(self):
         endpoint = Endpoint("127.0.0.1", 8332, False, "u", "p")
@@ -457,27 +406,6 @@ class TxCheckTest(unittest.TestCase):
             with patch.object(core.connection, "request", side_effect=socket.timeout):
                 with self.assertRaisesRegex(NodeError, "Bitcoin Core timed out during scanblocks"):
                     core.call("scanblocks")
-        electrs = Electrs(Endpoint("127.0.0.1", 50001, False))
-        with patch.object(electrs, "socket", create=True) as connection:
-            connection.sendall.side_effect = socket.timeout
-            with self.assertRaisesRegex(NodeError, "get_history after 60 seconds"):
-                electrs.call("blockchain.scripthash.get_history")
-
-    def test_electrs_retries_the_stalled_lookup_on_the_same_client(self):
-        client = Electrs(Endpoint("127.0.0.1", 50001, False))
-        method = "blockchain.scripthash.get_history"
-        script_hash = "ab" * 32
-        answer = [{"height": 2, "tx_hash": "cd" * 32}]
-        notices = []
-        with patch.object(client, "close") as close, patch.object(client, "__enter__") as reconnect:
-            with patch.object(client, "call", side_effect=[ElectrsTimeout("timeout"), answer]) as call:
-                result = client.lookup(method, script_hash, no_op, lambda: notices.append("retry"))
-            close.assert_called_once()
-            reconnect.assert_called_once()
-        self.assertEqual(result, answer)
-        self.assertEqual(notices, ["retry"])
-        self.assertEqual([entry.args for entry in call.call_args_list], [(method, script_hash)] * 2)
-
     def test_core_targeted_fetch_and_height_progress(self):
         for targeted in (True, False):
             with self.subTest(targeted=targeted):

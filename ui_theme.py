@@ -80,9 +80,11 @@ def apply_theme(root, p):
     style.configure("Subtitle.TLabel", background=p.header, foreground="#cfdded")
     style.configure("Heading.TLabel", font=("Segoe UI", 12, "bold"))
     style.configure("History.TLabel", font=("Segoe UI", 10, "bold"))
+    style.configure("NodeHeight.TLabel", foreground=p.accent, font=("Segoe UI", 13, "bold"))
     style.configure("Muted.TLabel", foreground=p.muted)
     style.configure("Toolbar.TLabel", background=p.background, foreground=p.muted)
     edges = {"bordercolor": p.border, "lightcolor": p.border, "darkcolor": p.border}
+    style.configure("NodeCard.TFrame", **edges, relief="solid", borderwidth=1)
     style.configure("TLabelframe", **edges, background=p.surface, relief="solid", borderwidth=1)
     style.configure("TLabelframe.Label", background=p.background, foreground=p.ink,
                     font=("Segoe UI", 10, "bold"))
