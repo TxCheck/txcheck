@@ -6,9 +6,10 @@ TxCheck is a watch-only desktop app for checking a single-signature Bitcoin wall
 
 **Safest setup for wallet privacy.** Run TxCheck with your own Bitcoin Core node over loopback, or connect to your own remote node through a trusted encrypted tunnel or verified TLS. The app derives wallet scripts on your computer. Only your configured Bitcoin Core node receives the scripts and wallet-related RPC queries. Your account extended public key stays on your computer. TxCheck has no public fallback or telemetry.
 
-## Run on Windows
+## Run TxCheck
 
-Open the locally built **TxCheck.exe**, double-click **Open TxCheck.cmd**, or run `python app.py` from the source directory. Running from source requires Python 3.9 or newer with Tkinter and OpenSSL RIPEMD-160 support.
+- **Windows x64** · Download `TxCheck.exe` and its SHA-256 checksum from the [latest GitHub release](https://github.com/TxCheck/txcheck/releases/latest). The executable is unsigned and includes Python and Tk. From a source checkout, you can also double-click **Open TxCheck.cmd** or run `python app.py`.
+- **macOS and Linux** · Run `python3 app.py` from the source directory or [build for your platform](#verify-and-build-locally). Running from source requires a graphical desktop, Python 3.9 or newer with Tkinter, and OpenSSL RIPEMD-160 support.
 
 ## Connect to your Bitcoin Core node
 
@@ -69,9 +70,11 @@ Historical exposures are permanent. Public-key publication is normal in the supp
 
 ## Verify and build locally
 
-Run `python -m unittest -v` for the derivation, transaction, storage and Bitcoin Core tests. Tests use public vectors and local node fixtures.
+Run `python -m unittest -v` for the derivation, transaction, storage and Bitcoin Core tests. Tests use public vectors and local node fixtures. Build on the target OS and architecture with the version of PyInstaller pinned in `requirements-build.txt`. [PyInstaller platform support](https://pyinstaller.org/en/stable/operating-mode.html)
 
-Use 64-bit Windows Python with Tkinter to build the executable.
+### Windows x64
+
+Use 64-bit Windows Python with Tkinter. Run these commands in PowerShell from the source directory.
 
 ```powershell
 python -m venv .venv
@@ -80,4 +83,40 @@ python -m venv .venv
 Get-FileHash .\dist\TxCheck.exe -Algorithm SHA256
 ```
 
-The build creates an unsigned local executable at `dist\TxCheck.exe`. Build files and local settings are ignored by Git. Keep wallet keys and RPC credentials out of the source tree.
+The build produces the unsigned `dist\TxCheck.exe`.
+
+### macOS
+
+Install [Python for macOS](https://www.python.org/downloads/macos/) with Tkinter. Use Python running natively on the target Mac (Apple silicon or Intel). From the source directory in Terminal, run the following and close the Tk test window when it opens.
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m tkinter
+.venv/bin/python -c 'import hashlib; hashlib.new("ripemd160")'
+.venv/bin/python -m pip install -r requirements-build.txt
+.venv/bin/python -m PyInstaller --clean --noconfirm --name TxCheck --onedir --windowed --noupx --specpath build app.py
+open dist/TxCheck.app
+```
+
+The local build produces `dist/TxCheck.app`. GitHub releases do not include a signed or notarized macOS package.
+
+### Linux
+
+Build on the Linux distribution and CPU architecture you plan to run on. On Debian or Ubuntu, install the desktop Python and build prerequisites.
+
+```sh
+sudo apt install python3 python3-venv python3-tk binutils
+```
+
+From the source directory, run the following and close the Tk test window when it opens.
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m tkinter
+.venv/bin/python -c 'import hashlib; hashlib.new("ripemd160")'
+.venv/bin/python -m pip install -r requirements-build.txt
+.venv/bin/python -m PyInstaller --clean --noconfirm --name TxCheck --onedir --noupx --specpath build app.py
+./dist/TxCheck/TxCheck
+```
+
+Keep the full `dist/TxCheck/` directory with its bundled libraries when moving the Linux build. Build files and local settings are ignored by Git. Keep wallet keys and RPC credentials out of the source tree.
