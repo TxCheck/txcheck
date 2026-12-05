@@ -213,7 +213,7 @@ class BitcoinCore:
         finally:
             finished.set()
             monitor.join()
-        if not result.get("completed", True) or result["from_height"] != lower or result["to_height"] != upper:
+        if not result.get("completed") or result["from_height"] != lower or result["to_height"] != upper:
             raise NodeError("Bitcoin Core stopped before completing the requested block range.")
         return result["relevant_blocks"]
 
@@ -227,24 +227,25 @@ class BitcoinCore:
         if block.offset != len(block.data):
             raise NodeError("Bitcoin Core returned block data with trailing bytes.")
 
-    def read_candidate_blocks(self, hashes, lower, upper, check, progress):
+    def candidate_blocks(self, hashes, lower, upper, check):
+        blocks = []
         for block_hash in hashes:
             check()
             header = self.call("getblockheader", block_hash)
             height = header["height"]
             if header["confirmations"] < 1 or not lower <= height <= upper:
                 raise NodeError("Bitcoin Core changed chains during the scan. Retry the scan.")
-            progress(f"Reading block {height:,} · range {lower:,}–{upper:,}")
-            yield from self.block_transactions(block_hash, height, check)
+            blocks.append((height, block_hash, None))
+        return sorted(blocks)
 
-    def read_wallet_transactions(self, hashes, descriptors, lower, upper, check, progress):
+    def wallet_blocks(self, hashes, descriptors, lower, upper, check, progress):
+        by_block = {}
         for offset in range(0, len(hashes), CORE_ACTIVITY_BATCH):
             check()
             candidates = hashes[offset:offset + CORE_ACTIVITY_BATCH]
             progress(f"Verifying candidate blocks {offset + 1:,}–{offset + len(candidates):,} of {len(hashes):,}"
                      f" · range {lower:,}–{upper:,}")
             activity = self.call("getdescriptoractivity", candidates, descriptors, False)["activity"]
-            by_block = {}
             for event in activity:
                 block_hash = event["blockhash"]
                 height = event["height"]
@@ -252,19 +253,9 @@ class BitcoinCore:
                     raise NodeError("Bitcoin Core returned wallet activity outside the requested range.")
                 txid = event["spend_txid"] if event["type"] == "spend" else event["txid"]
                 by_block.setdefault((height, block_hash), {})[txid] = None
+        return [(height, block_hash, txids) for (height, block_hash), txids in sorted(by_block.items())]
 
-            for (height, block_hash), txids in sorted(by_block.items()):
-                check()
-                progress(f"Reading transactions in block {height:,} · range {lower:,}–{upper:,}")
-                if height == 0 or len(txids) >= CORE_FULL_BLOCK_THRESHOLD:
-                    yield from self.block_transactions(block_hash, height, check)
-                else:
-                    for txid in txids:
-                        check()
-                        encoded = self.call("getrawtransaction", txid, False, block_hash)
-                        yield height, checked_transaction(encoded, txid)
-
-    def transactions(self, scripts, tip, start, check, progress):
+    def transactions(self, scripts, tip, start, check, progress, *, checkpoint=None):
         if tip.note:
             raise NodeError(tip.note)
         if start < self.prune_height:
@@ -273,16 +264,39 @@ class BitcoinCore:
             raise NodeError("The starting height is above the Bitcoin Core tip.")
         descriptors = [f"raw({script.hex()})" for script in scripts]
         targeted = self.supports_activity()
+        covered = start - 1
+
+        def save_through(height):
+            nonlocal covered
+            if checkpoint is not None and height > covered:
+                block_hash = self.block_hash(height)
+                if self.block_hash(tip.height) != tip.block_hash:
+                    raise NodeError("Bitcoin Core changed chains during the scan. Retry the scan.")
+                checkpoint(height, block_hash)
+                covered = height
+
         for lower in range(start, tip.height + 1, CORE_SCAN_BATCH):
             check()
             upper = min(lower + CORE_SCAN_BATCH - 1, tip.height)
             verify_matches = not targeted and not self.pruned
             hashes = self.filter_range(descriptors, lower, upper, verify_matches, progress)
-            check()
             if targeted:
-                yield from self.read_wallet_transactions(hashes, descriptors, lower, upper, check, progress)
+                blocks = self.wallet_blocks(hashes, descriptors, lower, upper, check, progress)
             else:
-                yield from self.read_candidate_blocks(hashes, lower, upper, check, progress)
+                blocks = self.candidate_blocks(hashes, lower, upper, check)
+            for height, block_hash, txids in blocks:
+                save_through(height - 1)
+                check()
+                progress(f"Reading transactions in block {height:,} · range {lower:,}–{upper:,}")
+                if txids is None or height == 0 or len(txids) >= CORE_FULL_BLOCK_THRESHOLD:
+                    yield from self.block_transactions(block_hash, height, check)
+                else:
+                    for txid in txids:
+                        check()
+                        encoded = self.call("getrawtransaction", txid, False, block_hash)
+                        yield height, checked_transaction(encoded, txid)
+                save_through(height)
+            save_through(upper)
         if self.block_hash(tip.height) != tip.block_hash:
             raise NodeError("Bitcoin Core changed chains during the scan. Retry the scan.")
 

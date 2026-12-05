@@ -17,6 +17,10 @@ class ScanRequest:
     start: int
     filename: str
 
+    @property
+    def progress_filename(self):
+        return self.filename.removesuffix(".bin") + "-progress.bin"
+
 
 def pack_transaction(height, tx):
     return [
@@ -38,7 +42,7 @@ def unpack_transaction(record):
     )
 
 
-def scan_history(node, tip, request, saved, check, progress):
+def scan_history(node, tip, request, saved, check, progress, *, partial=None, save_progress=None):
     if saved is not None:
         if saved["chain"] != tip.chain:
             saved = None
@@ -51,27 +55,45 @@ def scan_history(node, tip, request, saved, check, progress):
             progress("The chain changed at the saved checkpoint. Rebuilding wallet history…")
             saved = None
 
+    checkpoint = saved
+    if partial is not None and partial["chain"] == tip.chain:
+        height = partial["height"]
+        if request.start <= height <= tip.height and (saved is None or height > saved["height"]):
+            if node.block_hash(height) == partial["hash"]:
+                checkpoint = partial
+            else:
+                progress("The chain changed at the saved progress. Returning to the last valid checkpoint…")
+
     scripts = {item.script: item for item in derive_scripts(
         request.account, request.profiles, request.first, request.last, check
     )}
     result = ExposureScan(scripts)
-    records = list(saved["transactions"]) if saved is not None else []
-    lower = saved["height"] + 1 if saved is not None else request.start
+    records = list(checkpoint["transactions"]) if checkpoint is not None else []
+    lower = checkpoint["height"] + 1 if checkpoint is not None else request.start
     for record in records:
         check()
         result.accept(*unpack_transaction(record))
+
+    def save_through(height, block_hash):
+        save_progress({
+            "chain": tip.chain, "height": height, "hash": block_hash,
+            "transactions": records,
+        })
+        progress(f"Saved scan progress through block {height:,}.")
+
     if lower <= tip.height:
-        if saved is not None:
+        if checkpoint is not None:
             progress(f"Refreshing blocks {lower:,}–{tip.height:,} from the saved checkpoint…")
-        for height, tx in node.transactions(scripts, tip, lower, check, progress):
+        options = {"checkpoint": save_through} if save_progress is not None else {}
+        for height, tx in node.transactions(scripts, tip, lower, check, progress, **options):
             if result.accept(height, tx):
                 records.append(pack_transaction(height, tx))
-    elif saved is None:
+    elif checkpoint is None:
         raise NodeError("The starting height is above the Bitcoin Core tip.")
     else:
         progress(f"Already scanned through block {tip.height:,}.")
     check()
-    if saved is not None and node.block_hash(saved["height"]) != saved["hash"]:
+    if checkpoint is not None and node.block_hash(checkpoint["height"]) != checkpoint["hash"]:
         raise NodeError("The saved checkpoint changed during the scan. Retry the scan.")
     exposures = result.finish()
     snapshot = {

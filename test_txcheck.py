@@ -342,6 +342,62 @@ class TxCheckTest(unittest.TestCase):
         self.assertEqual(rebuilt["hash"], "reorg")
         self.assertTrue(advanced)
 
+    def test_interrupted_scan_resumes_at_the_first_unverified_block(self):
+        account, _ = read_account(ZPUB)
+        request = ScanRequest(account, True, (NATIVE,), 0, 0, 0, "test")
+
+        class Closed(Exception):
+            pass
+
+        for targeted in (False, True):
+            with self.subTest(targeted=targeted):
+                server, _, spend_id = core_fixture(targeted=targeted)
+                reply = server.reply
+                ranges = []
+
+                def tracked(method, params):
+                    if method == "scanblocks" and params[0] == "start":
+                        ranges.append(params[2:4])
+                    return reply(method, params)
+
+                server.reply = tracked
+                store = SessionStore()
+
+                def save_and_close(snapshot):
+                    store.write(request.progress_filename, snapshot)
+                    raise Closed
+
+                with serve(server) as port, BitcoinCore(Endpoint("127.0.0.1", port, False, "u", "p")) as node:
+                    tip = node.tip()
+                    with self.assertRaises(Closed):
+                        scan_history(node, tip, request, None, no_op, no_op, save_progress=save_and_close)
+                    partial = store.read(request.progress_filename)
+                    self.assertEqual(partial["height"], 1)
+                    self.assertEqual(partial["transactions"], [])
+
+                    def save(snapshot):
+                        store.write(request.progress_filename, snapshot)
+
+                    _, exposures, completed, _ = scan_history(
+                        node, tip, request, None, no_op, no_op, partial=partial, save_progress=save,
+                    )
+                    self.assertEqual(ranges, [[0, 2], [2, 2]])
+                    self.assertEqual(exposures[0].txid, spend_id)
+                    partial = store.read(request.progress_filename)
+                    self.assertEqual(partial["height"], 2)
+                    self.assertEqual(partial["transactions"], completed["transactions"])
+
+                    _, exposures, _, advanced = scan_history(
+                        node, tip, request, None, no_op, no_op, partial=partial,
+                    )
+                    self.assertTrue(advanced)
+                    self.assertEqual(exposures[0].txid, spend_id)
+                    self.assertEqual(ranges, [[0, 2], [2, 2]])
+
+                    partial["hash"] = "stale-branch"
+                    scan_history(node, tip, request, None, no_op, no_op, partial=partial)
+                    self.assertEqual(ranges[-1], [0, 2])
+
     def test_protected_settings(self):
         with tempfile.TemporaryDirectory() as directory:
             store = LocalStore(directory)

@@ -6,6 +6,7 @@ import queue
 import ssl
 import threading
 import tkinter as tk
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from tkinter import filedialog, messagebox, ttk
 from typing import Optional
@@ -504,8 +505,13 @@ class App:
                     if genesis_view is not None:
                         self.core.start_height.set("0")
                         request = genesis
-                if self.load_scan_view(request) is not None:
-                    self.node_view.progress = "Saved history loaded."
+                completed = self.load_scan_view(request)
+                partial = self.store.read(request.progress_filename) if completed is None else None
+                if completed is not None or partial is not None:
+                    if completed is None:
+                        self.node_view.progress = f"Saved scan progress through block {partial['height']:,}."
+                    else:
+                        self.node_view.progress = "Saved history loaded."
                     if self.refresh_on_startup.get():
                         if endpoint.cookie or (endpoint.username and endpoint.password):
                             return True
@@ -681,7 +687,8 @@ class App:
             report("error", message)
 
         try:
-            with BitcoinCore(job.endpoint) as node:
+            lock = self.store.scan_lock(scan.filename) if scan and remember_history else nullcontext()
+            with lock, BitcoinCore(job.endpoint) as node:
                 tip = node.tip()
                 transport = "Verified TLS" if job.endpoint.tls else "Plaintext RPC"
                 storage = f"Pruned below {node.prune_height:,}" if node.pruned else "Archival node"
@@ -695,14 +702,25 @@ class App:
                 if tip.note:
                     raise NodeError(tip.note)
                 progress("Preparing wallet scripts and history…")
-                saved = None
+                saved = partial = save_progress = None
                 if remember_history:
                     try:
                         saved = self.store.read(scan.filename)
                     except (OSError, ValueError, KeyError):
                         progress("Saved scan was unreadable. Rebuilding wallet history…")
+                    try:
+                        partial = self.store.read(scan.progress_filename)
+                    except (OSError, ValueError, KeyError):
+                        progress("Saved scan progress was unreadable. Checking completed history…")
+
+                    def save_progress(data):
+                        try:
+                            self.store.write(scan.progress_filename, data)
+                        except (OSError, ValueError) as error:
+                            raise NodeError(f"Could not save progress at block {data['height']:,}. {error}") from error
+
                 result, exposures, snapshot, advanced = scan_history(
-                    node, tip, scan, saved, check, progress
+                    node, tip, scan, saved, check, progress, partial=partial, save_progress=save_progress
                 )
                 progress("Checking confirmed unspent outputs…")
                 review = self.remediation(node, result, exposures, tip, check)

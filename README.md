@@ -47,7 +47,9 @@ Use **Start block 0** and include every used receiving and change index when you
 
 Use **Settings → Save settings…** to save the Core connection, scan range and your storage preferences. Saving the extended public key or RPC password is opt-in for new configurations. On Windows, the settings and scan files are encrypted by Windows DPAPI for your Windows user in `%LOCALAPPDATA%\TxCheck`. On other platforms they stay in memory for the session. Existing Core settings, scan history and saved startup preferences carry over.
 
-A completed scan saves its block height and hash, the relevant transactions, and the last successful exposed-UTXO check when history storage is enabled. A refresh checks the checkpoint against your node and starts with the next block. If a reorganization invalidates the checkpoint, TxCheck rebuilds from the configured start. A cancelled scan or an incomplete block-filter pass leaves the previous completed checkpoint available. When the height is unchanged, TxCheck can still refresh output status against the node's current UTXO set and mempool.
+With history enabled, TxCheck saves each verified matching block and records consecutive nonmatching blocks together as Core finishes checking their filters. When you close or cancel a scan, TxCheck can resume after the last verified block. A filter request still running in Bitcoin Core may need to be repeated because Core returns the matching blocks when the request finishes. TxCheck verifies checkpoint hashes against your node before reusing them after a restart or a reorganization.
+
+Completed scans also save their exposure results and last successful exposed-UTXO check. TxCheck keeps those results available while a newer scan is in progress. When the height is unchanged, it can still refresh output status against the node's current UTXO set and mempool.
 
 With history enabled, **Scan / refresh wallet** also saves the scan setup, including a change to **Start block**. The existing preferences still control whether TxCheck saves the account key or RPC password. If you keep the account key out of saved settings, paste the same key again to see its history after reopening.
 

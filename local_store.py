@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import tempfile
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from ctypes import wintypes
 from pathlib import Path
@@ -71,6 +72,22 @@ class LocalStore:
         finally:
             source.unlink(missing_ok=True)
 
+    @contextmanager
+    def scan_lock(self, filename):
+        import msvcrt
+
+        self.directory.mkdir(parents=True, exist_ok=True)
+        with (self.directory / (filename + ".lock")).open("a+b") as handle:
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as error:
+                raise OSError("Another TxCheck window may already be scanning this wallet and range.") from error
+            try:
+                yield
+            finally:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
 
 class SessionStore:
     persistent = False
@@ -83,6 +100,9 @@ class SessionStore:
 
     def write(self, filename, data):
         self.entries[filename] = deepcopy(data)
+
+    def scan_lock(self, filename):
+        return nullcontext()
 
 
 def default_store():
