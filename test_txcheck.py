@@ -13,8 +13,9 @@ from unittest.mock import patch
 from local_store import LocalStore, SessionStore, history_filename
 from nodes import BitcoinCore, ChainTip, Endpoint, NodeError
 from remediation import CheckedReview, guidance
+from sparrow import address_script, read_addresses
 from transactions import ExposureScan, FundingOutput, PendingSpend, Reader, UnspentOutput, decode_transaction
-from wallet import LEGACY, NATIVE, NESTED, P2PK, TAPROOT, address_for, derive_scripts, hash256, read_account
+from wallet import LEGACY, NATIVE, NESTED, P2PK, TAPROOT, address_for, derive_scripts, hash160, hash256, read_account
 from wallet_scan import ScanRequest, saved_exposures, scan_history
 
 # Public account vectors from BIP84 and BIP86.
@@ -187,6 +188,53 @@ class TxCheckTest(unittest.TestCase):
         test_script = bytes.fromhex("76a914" + "00" * 20 + "88ac")
         entry = type(entry)(test_script, b"", "0/0", LEGACY)
         self.assertEqual(address_for(entry, "main"), "1111111111111111111114oLvT2")
+
+    def test_sparrow_csv_lists_receive_and_change_without_keys(self):
+        entries = {entry.path: entry for entry in scripts().values() if entry.profile == NATIVE}
+        with tempfile.TemporaryDirectory() as directory:
+            files = [Path(directory) / name for name in ("receive.csv", "change.csv")]
+            header = "Index,Payment Address,Derivation,Label\n"
+            for branch, file in enumerate(files):
+                address = address_for(entries[f"{branch}/0"], "main")
+                file.write_text(header + f'0,{address},m/84\'/0\'/0\'/{branch}/0,"label, ignored"\n', encoding="utf-8-sig")
+            imported = read_addresses(files)
+            self.assertEqual(imported.counts, (1, 1))
+            self.assertEqual(imported.chains, {"main"})
+            self.assertEqual({entry.script for entry in imported.entries}, {entry.script for entry in entries.values()})
+            self.assertTrue(all(not entry.key for entry in imported.entries))
+            self.assertEqual(imported.fingerprint, read_addresses(files[::-1]).fingerprint)
+            self.assertEqual(read_addresses(files[:1]).counts, (1, 0))
+            file = files[0]
+            file.write_text("Date,TXID\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "address CSV"):
+                read_addresses([file])
+
+    def test_sparrow_listed_addresses_detect_supported_exposures(self):
+        for profile in (LEGACY, NATIVE, NESTED, TAPROOT):
+            with self.subTest(profile=profile):
+                entry = next(item for item in scripts(XPUB, (profile,)).values() if item.profile == profile)
+                address = address_for(entry, "main")
+                decoded, kind, networks = address_script(address)
+                self.assertEqual((decoded, kind, networks), (entry.script, profile, {"main"}))
+                with self.assertRaisesRegex(ValueError, "checksum"):
+                    address_script(address[:-1] + ("z" if address[-1] == "q" else "q"))
+                listed = type(entry)(decoded, b"", entry.path, kind)
+                scanner = ExposureScan({decoded: listed})
+                funding, funding_id, spend, spend_id = sample(entry)
+                scanner.accept(1, decode_transaction(Reader(funding)))
+                if profile == TAPROOT:
+                    self.assertEqual(scanner.finish()[0].public_key, entry.script[2:].hex())
+                    continue
+                reuse, reuse_id = serialize(bytes((1,)) * 36, b"", decoded)
+                scanner.accept(2, decode_transaction(Reader(reuse)))
+                if profile == NESTED:
+                    redeem = b"\x00\x14" + hash160(entry.key)
+                    spend, spend_id = serialize(bytes.fromhex(funding_id)[::-1] + bytes(4), varbytes(redeem), b"\x51",
+                                                (b"signature", entry.key))
+                scanner.accept(3, decode_transaction(Reader(spend)))
+                exposures = scanner.finish()
+                self.assertEqual([(row.txid, row.public_key) for row in exposures], [(spend_id, entry.key.hex())])
+                self.assertEqual([coin.txid for coin in scanner.unspent_candidates(exposures)], [reuse_id])
 
     def test_output_and_input_exposures(self):
         derived = scripts(XPUB, (LEGACY, NATIVE, NESTED, TAPROOT))

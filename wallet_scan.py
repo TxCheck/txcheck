@@ -1,21 +1,24 @@
 """Resume a completed scan from a checkpoint on the active chain."""
 
 from dataclasses import asdict, dataclass
+from typing import Optional
 
 from nodes import NodeError
+from sparrow import SparrowAddresses
 from transactions import Exposure, ExposureScan, Transaction, TxInput
 from wallet import PublicKey, derive_scripts
 
 
 @dataclass(frozen=True)
 class ScanRequest:
-    account: PublicKey
+    account: Optional[PublicKey]
     mainnet: bool
     profiles: tuple
     first: int
     last: int
     start: int
     filename: str
+    imported: Optional[SparrowAddresses] = None
 
     @property
     def progress_filename(self):
@@ -64,9 +67,10 @@ def scan_history(node, tip, request, saved, check, progress, *, partial=None, sa
             else:
                 progress("The chain changed at the saved progress. Returning to the last valid checkpoint…")
 
-    scripts = {item.script: item for item in derive_scripts(
+    entries = request.imported.entries if request.imported else derive_scripts(
         request.account, request.profiles, request.first, request.last, check
-    )}
+    )
+    scripts = {item.script: item for item in entries}
     result = ExposureScan(scripts)
     records = list(checkpoint["transactions"]) if checkpoint is not None else []
     lower = checkpoint["height"] + 1 if checkpoint is not None else request.start
@@ -111,8 +115,12 @@ def saved_exposures(snapshot):
 
 
 def describe_coverage(request, chain, height):
-    coverage = (f"indices {request.first:,}–{request.last:,} per branch on {chain}; "
-                f"blocks {request.start:,}–{height:,}")
+    if request.imported:
+        receive, change = request.imported.counts
+        scope = f"imported Sparrow addresses only ({receive:,} receive, {change:,} change)"
+    else:
+        scope = f"indices {request.first:,}–{request.last:,} per branch"
+    coverage = f"{scope} on {chain}; blocks {request.start:,}–{height:,}"
     if request.start:
         coverage += f". Earlier blocks 0–{request.start - 1:,} were outside this scan"
     return coverage

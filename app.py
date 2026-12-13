@@ -1,5 +1,6 @@
 """TxCheck desktop application. Run with python app.py."""
 
+import csv
 import http.client
 import ipaddress
 import queue
@@ -14,6 +15,7 @@ from typing import Optional
 from local_store import default_store, history_filename
 from nodes import BitcoinCore, Endpoint, NodeError
 from remediation import CheckedReview, guidance
+from sparrow import read_addresses
 from transactions import exposure_key
 from ui_theme import THEME_CHOICES, apply_theme, attach_tooltip, palette_for, style_menu, text_panel
 from wallet import AUTO, PROFILES, read_account, select_profiles
@@ -34,6 +36,18 @@ ADDRESS_RANGE_HELP = (
     "Hover over each of the two addresses. If the path ends in ../0/48, the index is 48. "
     "Enter the higher number as the end and leave the start at 0. "
     "If only one list has a used address, use that index."
+)
+SPARROW_IMPORT_HELP = (
+    "Use your own private Bitcoin Core node in both Sparrow and TxCheck. Before syncing in Sparrow, "
+    "open Settings or Preferences, then Server, and select Bitcoin Core. Verify the URL points to your node. "
+    "Use 127.0.0.1 or localhost for this computer, or the private address of your own node. Click Test Connection, "
+    "then check Sparrow’s status-bar connection toggle before syncing.\n\n"
+    "If Sparrow has synced through a public or third-party server, that operator may already have seen and "
+    "linked wallet lookups. The CSV supplies wallet addresses. TxCheck scans them only against the private "
+    "Bitcoin Core node you configure.\n\n"
+    "In Sparrow, open the wallet’s Addresses tab. Click the export icon beside Receive Addresses and again "
+    "beside Change Addresses. Select both CSVs from the same account in TxCheck. Verify they include the "
+    "highest used index in each branch, including addresses with zero balance. Re-export as needed."
 )
 
 
@@ -67,7 +81,7 @@ class NodePanel(ttk.LabelFrame):
     settings_fields = ("host", "port", "tls", "ca_file", "username", "password", "cookie", "start_height")
 
     def __init__(self, parent, on_check):
-        super().__init__(parent, text="Bitcoin Core connection", padding=(12, 8))
+        super().__init__(parent, text="Your private Bitcoin Core node", padding=(12, 8))
         self.host = tk.StringVar(value="127.0.0.1")
         self.port = tk.StringVar(value="8332")
         self.tls = tk.BooleanVar()
@@ -200,7 +214,7 @@ class App:
         header.grid(row=0, rowspan=2, column=0, sticky="ew", pady=(0, 11))
         ttk.Label(header, text="TxCheck", style="Title.TLabel").pack(anchor="w")
         ttk.Label(
-            header, text="Check Bitcoin wallet exposure through your own node", style="Subtitle.TLabel"
+            header, text="Check wallet exposure using only your own private Bitcoin Core node", style="Subtitle.TLabel"
         ).pack(anchor="w", pady=(1, 0))
         self.setup = ttk.Frame(main, style="Workspace.TFrame")
         self.setup.grid(row=3, column=0, sticky="ew", pady=(0, 10))
@@ -211,8 +225,14 @@ class App:
         self.node_view = NodeView()
         self.add_connection_strip(main)
 
-        wallet = ttk.LabelFrame(self.setup, text="Wallet and scan range", padding=12)
-        wallet.grid(row=0, column=1, sticky="nsew", pady=(3, 0))
+        wallet_data = ttk.LabelFrame(self.setup, text="Wallet data", padding=4)
+        wallet_data.grid(row=0, column=1, sticky="nsew", pady=(3, 0))
+        self.wallet_input = ttk.Notebook(wallet_data)
+        self.wallet_input.pack(fill="both", expand=True)
+        wallet = ttk.Frame(self.wallet_input, padding=12)
+        self.wallet_input.add(wallet, text="Extended public key")
+        self.sparrow_panel = ttk.Frame(self.wallet_input, padding=12)
+        self.wallet_input.add(self.sparrow_panel, text="Sparrow CSV")
         wallet.columnconfigure(2, weight=1)
         self.key = tk.StringVar()
         self.profile = tk.StringVar(value=AUTO)
@@ -243,6 +263,17 @@ class App:
         self.first.trace_add("write", self.update_address_count)
         self.last.trace_add("write", self.update_address_count)
         self.update_address_count()
+        self.sparrow_files = ()
+        self.sparrow_addresses = None
+        self.sparrow_status = tk.StringVar(value="Choose both receive and change CSV files from one account.")
+        ttk.Button(self.sparrow_panel, text="Import address CSVs…", command=self.import_sparrow).pack(anchor="w")
+        ttk.Label(self.sparrow_panel, textvariable=self.sparrow_status, wraplength=285).pack(anchor="w", pady=(7, 8))
+        ttk.Label(self.sparrow_panel, text=(
+            "Before syncing in Sparrow, verify that it uses your own private Bitcoin Core node."
+        ), wraplength=285, style="Muted.TLabel").pack(anchor="w")
+        ttk.Button(self.sparrow_panel, text="Check Sparrow’s server and export files", command=lambda: messagebox.showinfo(
+            "Sparrow privacy and export", SPARROW_IMPORT_HELP, parent=self.root
+        )).pack(anchor="w", pady=(6, 0))
 
         actions = ttk.Frame(main, style="Workspace.TFrame")
         actions.grid(row=4, sticky="ew", pady=(0, 8))
@@ -314,6 +345,7 @@ class App:
         self.enable_table_copy(self.table, self.copy)
         self.table.bind("<<TreeviewSelect>>", self.select)
         refresh = self.load_settings()
+        self.wallet_input.bind("<<NotebookTabChanged>>", self.render_selected)
         for field in (self.key, self.profile, self.first, self.last):
             field.trace_add("write", self.render_selected)
         for field in (self.core.host, self.core.port, self.core.tls, self.core.start_height):
@@ -471,9 +503,35 @@ class App:
         status = "Settings saved." if self.store.persistent else "Settings saved for this session."
         self.set_progress(status)
 
+    def using_sparrow(self):
+        return self.wallet_input.select() == str(self.sparrow_panel)
+
+    def import_sparrow(self):
+        paths = filedialog.askopenfilenames(
+            parent=self.root, title="Choose Sparrow receive and change address CSVs",
+            filetypes=[("Sparrow address CSV", "*.csv")],
+        )
+        if paths:
+            try:
+                self.load_sparrow_files(paths)
+            except (OSError, ValueError, csv.Error) as error:
+                messagebox.showerror("Sparrow import failed", str(error), parent=self.root)
+                return
+            self.render_selected()
+
+    def load_sparrow_files(self, paths):
+        imported = read_addresses(paths)
+        self.sparrow_files = tuple(paths)
+        self.sparrow_addresses = imported
+        receive, change = imported.counts
+        status = f"Imported {receive:,} receive and {change:,} change addresses."
+        if not receive or not change:
+            status += " Import both branches for wallet coverage."
+        self.sparrow_status.set(status)
+
     def write_settings(self, key, credentials, history, startup):
         encoded = self.key.get().strip() if key else ""
-        if encoded:
+        if encoded and not self.using_sparrow():
             read_account(encoded)
         self.store.write("settings.bin", {
             "core": self.core.save_settings(credentials),
@@ -482,6 +540,7 @@ class App:
             "remember_key": key, "remember_credentials": credentials, "remember_history": history,
             "refresh_on_startup": startup,
             "autosave_scan_setup": True,
+            "sparrow_mode": self.using_sparrow(), "sparrow_files": self.sparrow_files,
         })
 
     def load_settings(self):
@@ -493,7 +552,15 @@ class App:
             for name in ("key", "profile", "first", "last", "remember_key", "remember_credentials", "remember_history"):
                 getattr(self, name).set(saved[name])
             self.refresh_on_startup.set(saved.get("refresh_on_startup", True))
-            if self.remember_history.get() and self.key.get():
+            if saved.get("sparrow_mode"):
+                self.wallet_input.select(self.sparrow_panel)
+            if saved.get("sparrow_files"):
+                try:
+                    self.load_sparrow_files(saved["sparrow_files"])
+                except (OSError, ValueError, csv.Error):
+                    self.sparrow_status.set("Saved Sparrow files could not be read. Import the CSVs again.")
+            ready = self.sparrow_addresses is not None if self.using_sparrow() else bool(self.key.get())
+            if self.remember_history.get() and ready:
                 endpoint, request = self.scan_request()
                 if request.start and not saved.get("autosave_scan_setup"):
                     # Older versions saved a genesis checkpoint without updating the start field.
@@ -605,6 +672,14 @@ class App:
 
     def scan_request(self, *, start=None):
         endpoint = self.core.endpoint()
+        if start is None:
+            start = self.scan_start()
+        if self.using_sparrow():
+            imported = self.sparrow_addresses
+            if imported is None:
+                raise ValueError("Import Sparrow receive and change address CSVs first.")
+            filename = history_filename("sparrow:" + imported.fingerprint, endpoint, (), 0, 0, start)
+            return endpoint, ScanRequest(None, "main" in imported.chains, (), 0, 0, start, filename, imported)
         encoded = self.key.get().strip()
         account, version = read_account(encoded)
         profiles = select_profiles(version, self.profile.get())
@@ -614,8 +689,6 @@ class App:
             raise ValueError("Enter whole numbers for the child indices.") from None
         if not 0 <= first <= last < 2**31 or last - first >= 10_000:
             raise ValueError("Choose up to 10,000 child indices from 0 to 2,147,483,647.")
-        if start is None:
-            start = self.scan_start()
         filename = history_filename(encoded, endpoint, profiles, first, last, start)
         return endpoint, ScanRequest(account, version[0], profiles, first, last, start, filename)
 
@@ -697,7 +770,9 @@ class App:
                 if not scan:
                     report("connected", None)
                     return
-                if (tip.chain == "main") != scan.mainnet:
+                if scan.imported and tip.chain not in scan.imported.chains:
+                    raise NodeError(f"The Sparrow addresses are for a different network. Your node reports {tip.chain}.")
+                if not scan.imported and (tip.chain == "main") != scan.mainnet:
                     raise NodeError(f"The extended key is for a different network. Your node reports {tip.chain}.")
                 if tip.note:
                     raise NodeError(tip.note)

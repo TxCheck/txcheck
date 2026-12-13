@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from wallet import DerivedScript, LEGACY, NATIVE, NESTED, P2PK, TAPROOT, hash256
+from wallet import DerivedScript, LEGACY, NATIVE, NESTED, P2PK, TAPROOT, hash160, hash256
 
 
 class Reader:
@@ -82,6 +82,32 @@ def script_pushes(script):
             yield reader.take(reader.number(1 << (opcode - 76)))
 
 
+def revealed_address_key(funding, spending):
+    """Match the revealed key to a listed address when no extended key is available."""
+    if funding.profile == LEGACY and not spending.witness:
+        try:
+            items = tuple(script_pushes(spending.script))
+        except ValueError:
+            return None
+    elif funding.profile in (NATIVE, NESTED):
+        items = spending.witness
+    else:
+        return None
+    if len(items) != 2 or not items[1]:
+        return None
+    key = items[1]
+    compressed = len(key) == 33 and key[0] in (2, 3)
+    if not compressed and not (funding.profile == LEGACY and len(key) == 65 and key[0] == 4):
+        return None
+    key_hash = hash160(key)
+    if funding.profile == LEGACY:
+        return key if key_hash == funding.script[3:23] else None
+    redeem = b"\x00\x14" + key_hash
+    if funding.profile == NATIVE:
+        return key if not spending.script and redeem == funding.script else None
+    return key if spending.script == b"\x16" + redeem and hash160(redeem) == funding.script[2:22] else None
+
+
 @dataclass(frozen=True)
 class Exposure:
     height: int
@@ -154,15 +180,20 @@ class ExposureScan:
                 ))
         for index, entry in enumerate(tx.inputs):
             prevout = entry.prev_txid, entry.prev_index
-            if prevout in self.outputs:
+            output = self.outputs.get(prevout)
+            if output is not None:
                 relevant = True
                 self.confirmed_spends.add(prevout)
-            candidates = {key for key in entry.witness if key in self.keys}
-            if entry.script and not entry.witness and entry.prev_txid != bytes(32):
-                try:
-                    candidates.update(key for key in script_pushes(entry.script) if key in self.keys)
-                except ValueError:
-                    continue  # An unrelated input may contain a malformed push.
+            if output is not None and not output.entry.key:
+                key = revealed_address_key(output.entry, entry)
+                candidates = {key} if key else set()
+            else:
+                candidates = {key for key in entry.witness if key in self.keys}
+                if self.keys and entry.script and not entry.witness and entry.prev_txid != bytes(32):
+                    try:
+                        candidates.update(key for key in script_pushes(entry.script) if key in self.keys)
+                    except ValueError:
+                        continue  # An unrelated input may contain a malformed push.
             if candidates:
                 self.spends.append((
                     prevout, height, txid, index,
@@ -178,12 +209,13 @@ class ExposureScan:
             entry = output.entry
             if entry.profile not in (LEGACY, NESTED, NATIVE):
                 continue
-            if entry.key not in candidates or witness != (entry.profile != LEGACY):
+            key = entry.key or next(iter(candidates))
+            if key not in candidates or witness != (entry.profile != LEGACY):
                 continue
             self.confirmed_spends.add(prevout)
             self.exposures.append(Exposure(
                 height, txid, f"Input {index}", entry.path, entry.profile,
-                "Public key in witness" if witness else "Public key in scriptSig", entry.key.hex(),
+                "Public key in witness" if witness else "Public key in scriptSig", key.hex(),
             ))
         return sorted(self.exposures, key=lambda row: (row.height, row.txid, row.location))
 

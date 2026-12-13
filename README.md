@@ -1,25 +1,36 @@
 # TxCheck
 
-TxCheck is a watch-only desktop app for checking a single-signature Bitcoin wallet account against your own Bitcoin Core node. Give it an account extended public key and it looks for public keys already visible on-chain. It shows the confirmed unspent outputs (UTXOs) tied to those keys and the transaction evidence for each finding. TxCheck uses public wallet data and read-only RPC. Your wallet handles signing and broadcasting.
+**TxCheck scans only against your own private Bitcoin Core node.** You can supply the wallet account as an extended public key or as Sparrow receive and change address CSVs. Both inputs use the same Bitcoin Core connection.
 
-**Bitcoin Core only.** Support for local electrs and public Electrum servers has been removed, along with the standalone UTXO checker. TxCheck checks a wallet account through a Bitcoin Core node you control. Older builds may still show the removed options.
+TxCheck is a watch-only desktop app for single-signature Bitcoin wallets. It identifies public keys already visible on-chain and shows the related confirmed unspent outputs (UTXOs) and transaction evidence. TxCheck uses read-only RPC. Your wallet handles signing and broadcasting.
 
-**Safest setup for wallet privacy.** Run TxCheck with your own Bitcoin Core node over loopback, or connect to your own remote node through a trusted encrypted tunnel or verified TLS. The app derives wallet scripts on your computer. Only your configured Bitcoin Core node receives the scripts and wallet-related RPC queries. Your account extended public key stays on your computer. TxCheck has no public fallback or telemetry.
+Wallet scripts are prepared locally. The account extended public key stays on your computer, and only the configured private Bitcoin Core node receives wallet lookups.
 
 ## Run TxCheck
 
 - **Windows x64** · Download `TxCheck.exe` and its SHA-256 checksum from the [latest GitHub release](https://github.com/TxCheck/txcheck/releases/latest). The executable is unsigned and includes Python and Tk. From a source checkout, you can also double-click **Open TxCheck.cmd** or run `python app.py`.
 - **macOS and Linux** · Run `python3 app.py` from the source directory or [build for your platform](#verify-and-build-locally). Running from source requires a graphical desktop, Python 3.9 or newer with Tkinter, and OpenSSL RIPEMD-160 support.
 
-## Connect to your Bitcoin Core node
+## Connect to your own private Bitcoin Core node
 
 1. Enable JSON-RPC and `blockfilterindex=1` on your node. Use Bitcoin Core 25.0 or later and wait for the filter index to sync. An archival node provides the block data needed to scan from genesis.
 2. Enter the node's host and port. Mainnet RPC defaults to `127.0.0.1:8332`. Enter the RPC username and password or select a local `.cookie` file. The cookie takes precedence and TxCheck reads its current value when connecting.
 3. Click **Check connection**. The app also checks the saved connection at startup and shows the chain, height, pruning, filter readiness, and transport.
 
-TxCheck accepts loopback and private-network endpoints. **Use TLS** verifies the certificate and hostname for a TLS proxy in front of Core. Select the proxy's CA certificate if it uses a private CA. With TLS off, RPC credentials and wallet queries travel in plaintext unless protected by a separate tunnel. Even on a private LAN, use trusted network equipment and keep Bitcoin Core RPC off the public internet.
+TxCheck restricts connections to loopback and private-network addresses. Enter an address for a node you control. Use loopback when Core runs on the same computer. Otherwise, use a trusted private network with an encrypted tunnel or **Use TLS** through a TLS proxy in front of Core. TxCheck verifies the TLS certificate and hostname. If the proxy uses a private CA, select its CA certificate. Without TLS or a tunnel, RPC credentials and wallet lookups travel in plaintext.
 
-## Scan a wallet
+## Scan with Sparrow address CSVs
+
+**Use your own private Bitcoin Core node in Sparrow too.** Before syncing, open Sparrow’s **Settings** or **Preferences → Server** and select **Bitcoin Core**. Verify that the URL points to your node. Use `127.0.0.1` or `localhost` for Core on this computer, or your node’s private IP address or hostname. Click **Test Connection**, then check the status-bar connection toggle before syncing. If Sparrow previously synced through a public or third-party server, that operator may already have seen and linked wallet lookups. [Sparrow’s connection guide](https://sparrowwallet.com/docs/connect-node.html)
+
+1. In Sparrow, select the wallet account and open **Addresses**. Click the export icon next to **Receive Addresses** and again next to **Change Addresses** to save two CSV files. Check that the exports include the highest used index in each branch, including addresses whose balance is now zero. [Sparrow’s address export controls](https://github.com/sparrowwallet/sparrow/blob/master/src/main/resources/com/sparrowwallet/sparrow/wallet/addresses.fxml)
+2. In TxCheck, open **Sparrow CSV** and click **Import address CSVs…**. Choose both exports from the same account. Confirm the receive and change counts, set **Start block** to **0** for genesis coverage, then click **Scan / refresh wallet**.
+
+The CSVs are read locally. TxCheck uses the addresses and derivation indices to query your configured Bitcoin Core node. It ignores CSV labels and needs no extended key for this mode. TxCheck saves the selected file locations with its settings and uses its usual encrypted scan history on Windows. Keep the CSVs private since the files group addresses from one wallet.
+
+Results cover the imported addresses and chosen block range. The import supports single-signature legacy, nested and native SegWit, and Taproot addresses. An address export cannot derive additional addresses or discover an unlisted script form that reused the same key. Re-export both lists as you use new addresses. Changing the imported set selects a new checkpoint. Unchanged exports reuse their existing checkpoint regardless of file order or labels.
+
+## Scan with an extended public key
 
 1. Paste the account-level extended public key from your wallet, such as the export at `m/84'/0'/0'`. Scan each account separately.
 2. Set the address type and inclusive address index range. The default **0–99** checks 100 receiving addresses and 100 change addresses. In Sparrow, open **Addresses** and scroll to the last used address in **Receive Addresses** and **Change Addresses**. Include addresses with transaction history and a zero balance. Turn off **View → Bitcoin Addresses → Hide Empty Used Addresses** to reveal them if needed. Sparrow can show unused addresses after the last used one. Hover over the last used address in each list to see its path. If it ends in `../0/48`, the index is **48**. Keep the start at **0** and enter the higher of the two indices as the end. A smaller range can miss findings and unspent outputs. A larger range takes more work to scan. The **?** beside the range shows these steps in the app. For `xpub`, the prefix-based option checks legacy, nested SegWit, and native SegWit. Choose **Taproot (BIP86)** explicitly for a Taproot account. The app also accepts `ypub` and the test-network equivalents `tpub`, `upub`, and `vpub`.
