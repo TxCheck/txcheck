@@ -26,7 +26,7 @@ TxCheck restricts connections to loopback and private-network addresses. Enter a
 1. In Sparrow, select the wallet account and open **Addresses**. Click the export icon next to **Receive Addresses** and again next to **Change Addresses** to save two CSV files. Check that the exports include the highest used index in each branch, including addresses whose balance is now zero. [Sparrow’s address export controls](https://github.com/sparrowwallet/sparrow/blob/master/src/main/resources/com/sparrowwallet/sparrow/wallet/addresses.fxml)
 2. In TxCheck, open **Sparrow CSV** and click **Import address CSVs…**. Choose both exports from the same account. Confirm the receive and change counts, set **Start block** to **0** for genesis coverage, then click **Scan / refresh wallet**.
 
-The CSVs are read locally. TxCheck uses the addresses and derivation indices to query your configured Bitcoin Core node. It ignores CSV labels and needs no extended key for this mode. TxCheck saves the selected file locations with its settings and uses its usual encrypted scan history on Windows. Keep the CSVs private since the files group addresses from one wallet.
+The CSVs are read locally. TxCheck converts the addresses to output scripts for queries to your configured Bitcoin Core node. Derivation paths stay local, CSV labels are ignored, and this mode needs no extended key. TxCheck saves the selected file locations with its settings and uses its usual encrypted scan history on Windows. Keep the CSVs private since the files group addresses from one wallet.
 
 Results cover the imported addresses and chosen block range. The import supports single-signature legacy, nested and native SegWit, and Taproot addresses. An address export cannot derive additional addresses or discover an unlisted script form that reused the same key. Re-export both lists as you use new addresses. Changing the imported set selects a new checkpoint. Unchanged exports reuse their existing checkpoint regardless of file order or labels.
 
@@ -64,7 +64,7 @@ Completed scans also save their exposure results and last successful exposed-UTX
 
 With history enabled, **Scan / refresh wallet** also saves the scan setup, including a change to **Start block**. The existing preferences still control whether TxCheck saves the account key or RPC password. If you keep the account key out of saved settings, paste the same key again to see its history after reopening.
 
-You can enable automatic wallet refresh in **Settings → Save settings…**. It uses an existing checkpoint and requires a saved account key and usable RPC credentials or a cookie file. When only checking the node connection, TxCheck does not query wallet scripts.
+You can enable automatic wallet refresh in **Settings → Save settings…**. It requires an existing checkpoint and usable Bitcoin Core RPC credentials or a cookie file. For an extended-key scan, save the account key. For a Sparrow CSV scan, keep both exports accessible at their saved paths. If you move the files, import them again. When only checking the node connection, TxCheck does not query wallet scripts.
 
 ## Exposed UTXOs
 
